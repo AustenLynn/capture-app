@@ -1,0 +1,136 @@
+# CI — every pull request and every push to main.
+#
+# The display name "CI" is load-bearing: eas-update.yml (and the automation
+# workflows) trigger on `workflow_run: workflows: [CI]`. Do not rename it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only: nothing here needs to write to the repo, and no secrets are used, so
+# this workflow is safe to run on pull requests from forks.
+permissions:
+  contents: read
+
+concurrency:
+  # Pull requests: one group per PR, a newer push cancels the older run (pointless now).
+  # main: one group per COMMIT (github.sha), so runs on main neither cancel nor replace
+  # each other — every commit on main gets a verdict (EAS Update waits for it). A group
+  # keyed on the ref would let a third push replace the run still queued for the second.
+  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Never real values. The bundle step only proves the app compiles; EXPO_PUBLIC_*
+  # are inlined into the JS, so real ones must not appear in a public CI log/artifact.
+  EXPO_PUBLIC_SUPABASE_URL: https://ci-dummy.supabase.co
+  EXPO_PUBLIC_SUPABASE_ANON_KEY: ci-dummy-anon-key
+  EXPO_NO_TELEMETRY: '1'
+  # Pinned so a new expo-doctor release cannot turn main red (and block OTA hotfixes).
+  EXPO_DOCTOR_VERSION: 1.21.9
+
+jobs:
+  verify:
+    name: Typecheck, lint, test, bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Secret guard (git-tracked files)
+        run: node scripts/check-secrets.mjs --git
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      # The e-mail alert script (.github/scripts) is Python stdlib only; the
+      # runner image ships python3.
+      - name: Alert script tests
+        run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py"
+
+      - name: Expo config resolves
+        run: npx expo config --type public > /dev/null
+
+      # Project health (config schema, native-module compatibility, lockfile, …).
+      # The "do installed packages match the SDK's expected patch versions" check
+      # depends on what Expo published TODAY, not on this commit — it runs
+      # separately below as a warning so an upstream patch release cannot block main.
+      - name: Expo Doctor
+        env:
+          EXPO_DOCTOR_SKIP_DEPENDENCY_VERSION_CHECK: '1'
+          EXPO_DOCTOR_WARN_ON_NETWORK_ERRORS: '1'
+        run: npx --yes "expo-doctor@${EXPO_DOCTOR_VERSION}"
+
+      - name: Expo SDK package versions (warning only)
+        continue-on-error: true
+        run: |
+          if ! npx expo install --check; then
+            echo "::warning title=Expo SDK packages behind::Run 'npx expo install --fix'. Native packages changed that way need a NEW APK (tag + EAS Build), not an OTA update."
+            exit 1
+          fi
+
+      # Proves the app bundles for Android exactly as `eas update` / EAS Build will
+      # bundle it (Metro + Hermes bytecode). --clear: Metro's cache does NOT notice a
+      # changed EXPO_PUBLIC_* value, so never reuse a cache for this.
+      - name: Bundle compiles (expo export, Android)
+        run: npx expo export --platform android --clear --output-dir "$RUNNER_TEMP/dist"
+
+      - name: Secret guard (exported bundle)
+        run: node scripts/check-secrets.mjs "$RUNNER_TEMP/dist"
+
+  audit:
+    name: Dependency audit (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      # Non-blocking by design. Every advisory open today is in the BUILD TOOLING
+      # that the Expo SDK pins transitively (Expo CLI, Metro, config plugins: xmldom,
+      # brace-expansion, cross-spawn, glob …) — code that runs on the build machine,
+      # not in the APK. `npm audit` cannot tell those apart from shipped code (expo is
+      # a runtime dependency), and they are only fixable by Expo releases. A blocking
+      # gate would be red from day one and would hold OTA hotfixes hostage to an
+      # unrelated advisory. Instead: high/critical counts are surfaced here on every
+      # run, and Dependabot opens the PRs.
+      - name: npm audit (high and critical)
+        continue-on-error: true
+        run: |
+          set +e
+          npm audit --audit-level=high > "$RUNNER_TEMP/audit.txt" 2>&1
+          rc=$?
+          {
+            echo '### npm audit (advisory, non-blocking)'
+            echo '```'
+            tail -n 12 "$RUNNER_TEMP/audit.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning title=npm audit::High/critical advisories in the dependency tree (see the job summary). Build-tooling advisories are fixed by Expo SDK patch releases."
+          fi
+          exit "$rc"

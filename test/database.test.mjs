@@ -5,23 +5,28 @@ import assert from 'node:assert/strict';
 // boot) must share ONE native connection. A second openDatabaseAsync on the same
 // file races the DDL batch and NPEs expo-sqlite on Android
 // ("NativeDatabase.prepareAsync has been rejected → java.lang.NullPointerException").
-// One init = the DDL batch + the formulario_cache.nombre ALTER patch. Counting the
-// execs proves init ran ONCE overall, not once per concurrent caller (3 callers
-// racing a per-caller init would give 3×).
-const EXECS_PER_INIT = 2;
-
-test('getDb opens the database exactly once under concurrent callers', async () => {
+// Counting the WAL pragma (run once per init) proves init ran ONCE overall, not once
+// per concurrent caller.
+test('getDb opens once under concurrent callers, and a failed open is retried, not cached', async () => {
   let opens = 0;
-  let execs = 0;
+  let inits = 0;
+  let failNext = true;
 
   mock.module('expo-sqlite', {
     namedExports: {
       openDatabaseAsync: async () => {
         opens++;
         await new Promise((r) => setTimeout(r, 10));   // simulate native open latency
+        if (failNext) { failNext = false; throw new Error('disk I/O error'); }
+        let userVersion = 0;
         return {
-          execAsync: async () => { execs++; },
-          getFirstAsync: async () => null,
+          execAsync: async (sql) => {
+            if (/journal_mode/.test(sql)) inits++;
+            const m = /PRAGMA user_version = (\d+)/.exec(sql);
+            if (m) userVersion = Number(m[1]);
+          },
+          getFirstAsync: async () => ({ user_version: userVersion }),
+          getAllAsync: async () => [{ name: 'nombre' }],
           runAsync: async () => {},
         };
       },
@@ -30,8 +35,16 @@ test('getDb opens the database exactly once under concurrent callers', async () 
 
   const { getDb } = await import('../src/db/database.ts');
 
+  // 1st boot attempt fails: every concurrent caller sees the error…
+  const failed = await Promise.allSettled([getDb(), getDb()]);
+  assert.deepEqual(failed.map((r) => r.status), ['rejected', 'rejected']);
+  assert.equal(opens, 1);
+
+  // …but the rejection is not memoized forever: the next call opens again.
   const [a, b, c] = await Promise.all([getDb(), getDb(), getDb()]);
-  assert.equal(opens, 1, `openDatabaseAsync ran ${opens}× — concurrent boot callers must share one connection`);
-  assert.equal(execs, EXECS_PER_INIT, 'the init sequence must run exactly once, not per caller');
+  assert.equal(opens, 2, `openDatabaseAsync ran ${opens}× — concurrent boot callers must share one connection`);
+  assert.equal(inits, 1, 'the init sequence must run exactly once, not per caller');
   assert.ok(a === b && b === c, 'all callers must get the same db instance');
+  assert.ok((await getDb()) === a);
+  assert.equal(opens, 2);
 });

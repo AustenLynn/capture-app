@@ -25,16 +25,10 @@
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#ffffff"
-      },
-      "permissions": [
-        "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION",
-        "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION"
-      ]
+      }
     },
     "extra": {
-      "note": "GMS-free: MapLibre/OSM + OS location; sideload/AppGallery; no FCM. expo-sqlite/expo-location autolink — no config plugin needed for M1.",
+      "note": "GMS-free: sideload/AppGallery; no FCM, no Google Play Services. No location permission: the app captures no GPS (re-add expo-location + its permissions together with the feature, in a NEW APK — it is a native change).",
       "eas": {
         "projectId": "babdd633-f686-4757-9a9f-5155a569711b"
       }

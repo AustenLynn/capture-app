@@ -1,7 +1,7 @@
 // Root: require login, then init Supabase, sync catalogs + cache the pilot form,
 // and render the form fully offline. The signed-in técnico's tecnico_id is
 // prefilled (and that field hidden). On save → enqueue to the SQLite outbox.
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { View, Text, Pressable, ActivityIndicator, StatusBar, Platform, StyleSheet, Alert, ScrollView } from 'react-native';
 import { useFonts, DMSans_400Regular, DMSans_500Medium, DMSans_600SemiBold } from '@expo-google-fonts/dm-sans';
 import { Fraunces_400Regular, Fraunces_600SemiBold } from '@expo-google-fonts/fraunces';
@@ -15,22 +15,27 @@ import { syncCatalogs, cacheForm, getCachedForm, reconcileProposals, syncListas,
 import { FormRenderer } from './src/ui/FormRenderer';
 import { Login } from './src/ui/Login';
 import { SUPABASE_URL, SUPABASE_ANON_KEY, CATALOGOS_PILOTO } from './src/config';
+import { errorLog, reportError, appVersionLabel } from './src/diagnostics/report';
 
 const outbox = new Outbox(new SqliteOutboxStore());
 const DEVICE_ID = 'huawei-pilot-01';   // TODO: stable per-device id
+// Synced faenas stay on the tablet this long (a local safety copy), then are purged.
+const RETENCION_SINCRONIZADOS_MS = 30 * 24 * 60 * 60 * 1000;
 
 export default function App() {
   const [authState, setAuthState] = useState<'checking' | 'out' | 'in'>('checking');
   const [usuario, setUsuario] = useState<Usuario | null>(null);
   const [status, setStatus] = useState('Iniciando…');
   const [blocked, setBlocked] = useState<string | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [form, setForm] = useState<CachedForm | null>(null);
   const [pendientes, setPendientes] = useState(0);
   const [saved, setSaved] = useState(false);
   const [screen, setScreen] = useState<'form' | 'pendientes' | 'edit'>('form');
   const [pendList, setPendList] = useState<OutboxEntry[]>([]);
   const [editEntry, setEditEntry] = useState<OutboxEntry | null>(null);
-  const [fontsLoaded] = useFonts({
+  const [fontsLoaded, fontError] = useFonts({
     DMSans_400Regular, DMSans_500Medium, DMSans_600SemiBold, Fraunces_400Regular, Fraunces_600SemiBold,
   });
 
@@ -44,13 +49,9 @@ export default function App() {
       .catch(() => setAuthState('out'));
   }, []);
 
-  // Once signed in: load the profile, then catalogs + the published form.
-  useEffect(() => {
-    if (authState === 'in') bootstrap().catch((e) => setStatus('Error: ' + e.message));
-  }, [authState]);
-
-  async function bootstrap() {
+  const bootstrap = useCallback(async () => {
     setBlocked(null);
+    setBootError(null);
     setStatus('Cargando perfil…');
     const u = await loadUsuario();
     setUsuario(u);
@@ -73,17 +74,29 @@ export default function App() {
       setStatus('Actualizando formulario…');
       await cacheForm(supabase(), formatoId);
       const nl = await syncListas(supabase(), formatoId);   // curated per-form option lists
-      console.log(`catalogos: ${n} filas · propuestas reconciliadas: ${resueltas} · listas: ${nl}`);
+      if (__DEV__) console.log(`catalogos: ${n} filas · propuestas reconciliadas: ${resueltas} · listas: ${nl}`);
     } catch (e) {
-      console.log('sin conexión, usando caché local:', String(e));
+      if (__DEV__) console.log('sin conexión, usando caché local:', String(e));
     }
 
     const cached = await getCachedForm(formatoId);
     if (!cached) throw new Error('No hay formulario en caché. Conéctate a internet y reinicia.');
     setForm(cached);
-    await refreshPend();
+    setPendientes((await outbox.pendientes()).length);
     setStatus('Listo');
-  }
+    // Housekeeping, best effort: never let it break the boot.
+    outbox.purgarSincronizados(RETENCION_SINCRONIZADOS_MS).catch(() => {});
+  }, []);
+
+  // Once signed in: load the profile, then catalogs + the published form.
+  useEffect(() => {
+    if (authState !== 'in') return;
+    bootstrap().catch((e) => {
+      const msg = String(e?.message ?? e);
+      setBootError(msg);
+      void reportError('boot', e);
+    });
+  }, [authState, bootstrap]);
 
   // The field bound to faena.tecnico_id is prefilled from the user's tecnico_id and hidden.
   const tecnicoField = useMemo(() => {
@@ -103,7 +116,18 @@ export default function App() {
 
   async function onComplete(faenaId: string, payload: Record<string, unknown>) {
     const wasEdit = screen === 'edit';
-    await outbox.enqueue(faenaId, payload);
+    try {
+      await outbox.enqueue(faenaId, payload);
+    } catch (e) {
+      // The write to local storage failed (e.g. the tablet is out of space). Keep the
+      // form on screen with everything the técnico typed and say so — showing
+      // "guardada" here would lose the faena.
+      void reportError('js', e);
+      Alert.alert('No se pudo guardar la faena',
+        'El dispositivo no pudo guardar los datos (¿sin espacio de almacenamiento?). ' +
+        'No cierres la aplicación: libera espacio y toca "Guardar faena" otra vez.');
+      return;
+    }
     await refreshPend();
     if (wasEdit) { setEditEntry(null); await openPendientes(); }   // back to the list
     else setSaved(true);
@@ -123,29 +147,92 @@ export default function App() {
   }
 
   async function flush() {
+    if (syncing) return;
+    setSyncing(true);
     setStatus('Sincronizando…');
-    const r = await outbox.flush(syncFaena);
-    await refreshPend();
-    if (r.fail > 0) {
-      const failed = (await outbox.pendientes()).find((e) => e.ultimoError);
-      const msg = failed?.ultimoError ?? 'desconocido';
-      console.log('SYNC ERROR:', msg);
-      setStatus(`Error: ${msg}`);
-    } else {
-      setStatus(`Sync: ${r.ok} ok`);
+    try {
+      const r = await outbox.flush(syncFaena);
+      const restantes = await outbox.pendientes();
+      setPendientes(restantes.length);
+      if (screen === 'pendientes') setPendList(restantes);
+      if (r.fail > 0) {
+        const msg = restantes.find((e) => e.ultimoError)?.ultimoError ?? 'desconocido';
+        setStatus(`Error: ${msg}`);
+        Alert.alert('Sincronización incompleta',
+          `${r.ok} faena(s) enviada(s), ${r.fail} con error. Siguen guardadas en el dispositivo.\n\n${msg}`);
+      } else {
+        setStatus(`Sync: ${r.ok} ok`);
+        if (r.ok > 0) Alert.alert('Sincronización completa', `${r.ok} faena(s) enviada(s).`);
+      }
+    } catch (e) {
+      setStatus('Error: ' + String((e as Error)?.message ?? e));
+      void reportError('sync', e);
+    } finally {
+      setSyncing(false);
     }
   }
 
-  async function logout() {
-    await signOut();
+  async function doLogout() {
+    try {
+      await signOut();
+    } catch (e) {
+      void reportError('js', e);
+    }
     setForm(null);
     setUsuario(null);
     setSaved(false);
     setBlocked(null);
+    setBootError(null);
+    setScreen('form');
+    setEditEntry(null);
     setAuthState('out');
   }
 
-  if (!fontsLoaded || authState === 'checking') {
+  // Pending faenas survive a logout (they stay in the outbox), but whoever signs in
+  // next on this tablet would send them under THEIR account — so ask first.
+  async function logout() {
+    let n = 0;
+    try { n = (await outbox.pendientes()).length; } catch { /* unknown → no warning */ }
+    if (n === 0) { await doLogout(); return; }
+    Alert.alert('Hay faenas sin sincronizar',
+      `Tienes ${n} faena(s) guardada(s) que aún no se envían. Si sales, quedan en este dispositivo ` +
+      'y se enviarán con la cuenta que inicie sesión después. Lo recomendable es sincronizar antes de salir.',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: 'Salir de todos modos', style: 'destructive', onPress: () => { void doLogout(); } },
+      ]);
+  }
+
+  // Header "ⓘ": form + account, the running version, and the local error log.
+  async function showInfo() {
+    if (!form) return;
+    const errores = await errorLog.list();
+    const lineas = [
+      usuario ? `${usuario.nombre}\n${usuario.rol.toLowerCase()}` : null,
+      `Versión de la app: ${appVersionLabel()}`,
+      `Errores registrados: ${errores.length}`,
+    ].filter(Boolean).join('\n');
+    const botones: { text: string; style?: 'cancel' | 'destructive'; onPress?: () => void }[] = [
+      { text: 'Cerrar', style: 'cancel' },
+    ];
+    if (errores.length > 0) {
+      botones.unshift({
+        text: 'Ver errores',
+        onPress: () => {
+          const ultimos = errores.slice(-5).reverse().map((r) =>
+            `${new Date(r.en).toLocaleString()} · ${r.tipo}${r.version ? ` · v${r.version}` : ''}\n${r.mensaje}`);
+          Alert.alert(`Últimos errores (${errores.length})`, ultimos.join('\n\n'), [
+            { text: 'Borrar registro', style: 'destructive', onPress: () => { void errorLog.clear(); } },
+            { text: 'Cerrar', style: 'cancel' },
+          ]);
+        },
+      });
+    }
+    Alert.alert(`${form.nombre ?? 'Formulario'} · v${form.version}`, lineas, botones);
+  }
+
+  // A font that fails to load must not hang the app on the spinner: fall back to system fonts.
+  if ((!fontsLoaded && !fontError) || authState === 'checking') {
     return <View style={[s.flex, s.center]}><ActivityIndicator size="large" color={color.tide} /><Text style={s.status}>Iniciando…</Text></View>;
   }
   if (authState === 'out') {
@@ -161,6 +248,20 @@ export default function App() {
       </View>
     );
   }
+  if (bootError) {
+    return (
+      <View style={[s.flex, s.center]}>
+        <Text style={[s.status, { paddingHorizontal: space.lg }]}>{bootError}</Text>
+        <Pressable style={[s.syncBtn, { marginTop: space.lg, backgroundColor: color.tide }]}
+          onPress={() => { bootstrap().catch((e) => setBootError(String(e?.message ?? e))); }}>
+          <Text style={s.syncText}>Reintentar</Text>
+        </Pressable>
+        <Pressable style={[s.syncBtn, { marginTop: space.md, backgroundColor: color.stone }]} onPress={logout}>
+          <Text style={s.syncText}>Salir</Text>
+        </Pressable>
+      </View>
+    );
+  }
   if (!form) {
     return <View style={[s.flex, s.center]}><ActivityIndicator size="large" color={color.tide} /><Text style={s.status}>{status}</Text></View>;
   }
@@ -171,10 +272,7 @@ export default function App() {
         {/* The lines are cut to keep the header one row high; tapping shows them in full. */}
         <Pressable
           style={s.barInfo}
-          onPress={() => Alert.alert(
-            `${form.nombre ?? 'Formulario'} · v${form.version}`,
-            usuario ? `${usuario.nombre}\n${usuario.rol.toLowerCase()}` : undefined,
-          )}
+          onPress={showInfo}
           accessibilityRole="button"
           accessibilityLabel="Ver la información completa del formulario y la cuenta"
         >
@@ -207,8 +305,8 @@ export default function App() {
           <Pressable style={s.syncBtn} onPress={openPendientes}>
             <Text style={s.syncText}>📋 Pendientes ({pendientes})</Text>
           </Pressable>
-          <Pressable style={s.syncBtn} onPress={flush}>
-            <Text style={s.syncText}>Sincronizar ({pendientes})</Text>
+          <Pressable style={[s.syncBtn, syncing && { opacity: 0.5 }]} onPress={flush} disabled={syncing}>
+            <Text style={s.syncText}>{syncing ? 'Sincronizando…' : `Sincronizar (${pendientes})`}</Text>
           </Pressable>
           <Pressable style={s.syncBtn} onPress={logout}>
             <Text style={s.syncText}>Salir</Text>

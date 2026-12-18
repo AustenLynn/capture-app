@@ -1,0 +1,58 @@
+# Dependabot: weekly, grouped, so it produces a couple of PRs — not a flood.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      dev-tooling:
+        dependency-type: development
+        update-types: [minor, patch]
+      runtime:
+        dependency-type: production
+        update-types: [minor, patch]
+    ignore:
+      # Versions of these are dictated by the Expo SDK: they move together via
+      # `npx expo install --fix` (patches) or an SDK upgrade (`npx expo install
+      # expo@latest`), never one by one. A minor/major bump here breaks the native
+      # build or the OTA runtime. Security updates still come through.
+      - dependency-name: expo
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: expo-*
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: '@expo/*'
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: babel-preset-expo
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: eslint-config-expo
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: react
+        update-types: [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]
+      - dependency-name: react-native
+        update-types: [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]
+      - dependency-name: '@types/react'
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: typescript
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: '@react-native-community/datetimepicker'
+      - dependency-name: react-native-get-random-values
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      # Majors of these need a deliberate migration (ESM-only uuid, flat-config eslint).
+      - dependency-name: uuid
+        update-types: [version-update:semver-major]
+      - dependency-name: '@types/uuid'
+        update-types: [version-update:semver-major]
+      - dependency-name: eslint
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ['*']

@@ -1,0 +1,331 @@
+# EAS Update — ship a JavaScript-only change over the air to the tablets.
+#
+# Runs after the "CI" workflow has SUCCEEDED for a push to main (so a red commit is
+# never published), and only when the change is OTA-safe:
+#
+#   guard    compares the native fingerprint of the commit with the git tag
+#            v<app.json version> — the commit the installed APK was built from.
+#            Different → "native change — needs a new build" in the summary, nothing
+#            is published, the run stays green. (scripts/ota-guard.mjs explains why
+#            the baseline is the build tag and not the previous commit.)
+#            If the guard itself breaks (exit code other than 0 / 3) the run FAILS —
+#            a broken guard must not look like "native change".
+#   publish  `eas update --channel production`, behind the `production` environment
+#            (required reviewers there make every OTA a human decision — see
+#            docs/PRODUCTION_CHECKLIST.md). Without an EXPO_TOKEN secret it skips, green.
+#            EXPO_TOKEN is given only to the steps that call `eas`, never to `npm ci`.
+#
+# Ordering: publishes are serialised (job-level concurrency on `publish`), and a commit
+# is only published while it is still the tip of main — checked when the run starts,
+# again when the guard ends, and again right before `eas update`. So an older commit
+# can never be published after (on top of) a newer one. If a run was skipped as
+# "superseded" and nothing newer got published (rare), use the manual run below.
+#
+# Manual run (Actions → EAS Update → Run workflow, branch main): re-publishes the
+# current main commit; it still requires a green CI run for that exact commit.
+name: EAS Update
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# No workflow-level `concurrency`: this workflow is started by EVERY finished CI run
+# (pull requests included) and most of those runs skip all their jobs. In a
+# workflow-level group such a no-op run would still replace the run that is waiting
+# to publish. The group is on the `publish` job instead.
+
+env:
+  EAS_CLI_VERSION: 28.5.0
+  EXPO_NO_TELEMETRY: '1'
+
+jobs:
+  guard:
+    name: OTA guard
+    # workflow_run also fires for CI runs of pull requests — including PRs from forks
+    # whose branch happens to be called "main". Only a push to this repo's main counts.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      safe: ${{ steps.result.outputs.safe }}
+      sha: ${{ steps.target.outputs.sha }}
+      version: ${{ steps.baseline.outputs.version }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+      DISPATCH_SHA: ${{ github.sha }}
+      DISPATCH_REF: ${{ github.ref }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Resolve the commit to publish
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          note() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$DISPATCH_REF" != "refs/heads/main" ]; then
+              echo "::error::EAS Update can only be run from main (got $DISPATCH_REF)."
+              exit 1
+            fi
+            sha="$DISPATCH_SHA"
+            ok=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&status=success&event=push&per_page=1" --jq '.total_count')
+            if [ "$ok" = "0" ]; then
+              echo "::error::No successful CI run for $sha. Wait for CI on main to pass, then run this again."
+              exit 1
+            fi
+          else
+            sha="$RUN_SHA"
+          fi
+          # A newer commit landed on main while this run waited: publishing this one
+          # now could put OLDER code on top of a newer update. Let the newer run do it.
+          tip=$(gh api "repos/$REPO/commits/main" --jq '.sha')
+          if [ "$tip" != "$sha" ]; then
+            note "### EAS Update: skipped — superseded"
+            note "main has moved on to \`${tip:0:7}\`; the run for that commit publishes instead of \`${sha:0:7}\`."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.target.outputs.current == 'true'
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          fetch-depth: 0          # needs the v* tags
+          persist-credentials: false
+
+      - name: Find the build baseline (tag v<version>)
+        id: baseline
+        if: steps.target.outputs.current == 'true'
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./app.json').expo.version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version^{commit}" > /dev/null; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "### OTA guard: ⛔ no build baseline — nothing published"
+              echo "There is no git tag \`v$version\`, so no APK is known to exist for app version \`$version\` and there is nothing to compare this commit against."
+              echo "- New version not built yet → tag \`v$version\` to start **EAS Build**, sideload the APK."
+              echo "- APK for \`$version\` already on the tablets but never tagged → tag the exact commit it was built from: \`git tag v$version <commit> && git push origin v$version\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.baseline.outputs.found == 'true'
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies (this commit and the baseline)
+        if: steps.baseline.outputs.found == 'true'
+        env:
+          VERSION: ${{ steps.baseline.outputs.version }}
+        run: |
+          set -euo pipefail
+          # --ignore-scripts: the fingerprint only reads the installed files.
+          npm ci --ignore-scripts
+          git worktree add --detach "$RUNNER_TEMP/baseline" "v$VERSION"
+          npm ci --ignore-scripts --prefix "$RUNNER_TEMP/baseline"
+
+      - name: Compare native fingerprints
+        id: fingerprint
+        if: steps.baseline.outputs.found == 'true'
+        run: |
+          set +e
+          node scripts/ota-guard.mjs --head . --base "$RUNNER_TEMP/baseline"
+          rc=$?
+          set -e
+          # The script's exit codes: 0 = OTA-safe, 3 = native change (a normal outcome,
+          # the run stays green). EVERYTHING else — 2 = "could not decide", 1 = Node
+          # crashed, 127 = no node … — means the guard is broken: fail the run, so it
+          # is noticed (alert e-mail) instead of silently blocking every OTA hotfix.
+          # Each accepted code must also be confirmed by the output the script wrote.
+          case "$rc" in
+            0) want="safe=true" ;;
+            3) want="reason=native-change" ;;
+            *) want="" ;;
+          esac
+          if [ -z "$want" ] || ! grep -qxF "$want" "$GITHUB_OUTPUT"; then
+            echo "::error::OTA guard could not decide (exit $rc). Nothing was published. This is a problem in the pipeline (scripts/ota-guard.mjs, @expo/fingerprint, the install), not a native change."
+            exit 1
+          fi
+
+      # `safe` is true ONLY when the fingerprint step succeeded and said so. Then one
+      # more look at main: if it moved while the guard ran, the newer commit's run
+      # publishes. Checked this late so that an outdated run does not even queue for
+      # the `publish` job (where it could displace the newer run that is waiting).
+      - name: Result
+        id: result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINGERPRINT_SAFE: ${{ steps.fingerprint.outcome == 'success' && steps.fingerprint.outputs.safe || 'false' }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          result="false"
+          if [ "$FINGERPRINT_SAFE" = "true" ]; then
+            tip=$(gh api "repos/$REPO/commits/main" --jq '.sha')
+            if [ "$tip" = "$SHA" ]; then
+              result="true"
+            else
+              {
+                echo "### EAS Update: skipped — superseded"
+                echo "main moved to \`${tip:0:7}\` while the guard ran; that commit's run publishes instead of \`${SHA:0:7}\`."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "safe=$result" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to channel "production"
+    needs: guard
+    if: needs.guard.outputs.safe == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    # One publish at a time, never cancelled half-way. On the JOB (not the workflow):
+    # only runs that really reach this job enter the group. A run still waiting here
+    # can be replaced by a later one; the tip-of-main checks (guard job + Preconditions
+    # below) make sure that whichever run executes publishes the newest commit or nothing.
+    concurrency:
+      group: eas-update-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      # No EXPO_TOKEN here: it is passed per step, only to the steps that call `eas`.
+      SHA: ${{ needs.guard.outputs.sha }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Preconditions
+        id: pre
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Only "is it configured?" — the token itself is not given to this step.
+          HAS_EXPO_TOKEN: ${{ secrets.EXPO_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_EXPO_TOKEN" != "true" ]; then
+            {
+              echo "### EAS Update: skipped — EXPO_TOKEN is not configured"
+              echo "Add an Expo access token as the secret \`EXPO_TOKEN\` of the \`production\` environment (not a repository secret). See docs/PRODUCTION_CHECKLIST.md."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Re-check after the (possibly long) wait for approval / the previous publish.
+          tip=$(gh api "repos/$REPO/commits/main" --jq '.sha')
+          if [ "$tip" != "$SHA" ]; then
+            {
+              echo "### EAS Update: skipped — superseded"
+              echo "main moved to \`${tip:0:7}\` while this run waited; that commit's run publishes instead."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.pre.outputs.go == 'true'
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        if: steps.pre.outputs.go == 'true'
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # --ignore-scripts: no dependency lifecycle script runs in the job that publishes.
+      - name: Install dependencies
+        if: steps.pre.outputs.go == 'true'
+        run: npm ci --ignore-scripts
+
+      - uses: expo/expo-github-action@5273c2136bd09c2a341fe3340d3e767ce5a13015 # v9.0.2
+        if: steps.pre.outputs.go == 'true'
+        with:
+          eas-version: ${{ env.EAS_CLI_VERSION }}
+          # Deliberately NO `token:` input — the action would export EXPO_TOKEN to every
+          # later step of the job. It only installs the CLI.
+          packager: npm
+
+      # ---- From here on: the only steps that receive EXPO_TOKEN (each one calls eas) ----
+      - name: Expo login works
+        if: steps.pre.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: eas whoami > /dev/null
+
+      # The bundle is built HERE with the variables of the EAS "production"
+      # environment. If they are missing or wrong, every tablet would download an app
+      # that cannot reach the server — so check them before anything is published.
+      # `env -u EXPO_TOKEN`: the repo script that eas runs does not need the token.
+      - name: Validate the production config (EAS environment "production")
+        if: steps.pre.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: eas env:exec production "env -u EXPO_TOKEN node --experimental-strip-types scripts/check-env.mjs" --non-interactive
+
+      # Last look before publishing (the install above took a moment). A step of its
+      # own, so that "Publish the update" succeeding always means: an update went out.
+      - name: Still the tip of main
+        id: tip
+        if: steps.pre.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/$REPO/commits/main" --jq '.sha')
+          if [ "$tip" != "$SHA" ]; then
+            {
+              echo "### EAS Update: skipped — superseded"
+              echo "main moved to \`${tip:0:7}\` while this run was preparing; that commit's run publishes instead."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish the update
+        if: steps.pre.outputs.go == 'true' && steps.tip.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          message="$(git log -1 --format=%s | cut -c1-200) (${SHA:0:7})"
+          # --clear-cache: Metro does not notice a changed EXPO_PUBLIC_* value.
+          eas update \
+            --channel production \
+            --environment production \
+            --platform android \
+            --clear-cache \
+            --non-interactive \
+            --message "$message" \
+            --json > "$RUNNER_TEMP/update.json"
+          {
+            echo "### EAS Update: ✅ published to channel \`production\`"
+            echo "Commit \`${SHA:0:7}\` — tablets pick it up the next time the app is opened with internet (it applies on the launch after that)."
+            echo ""
+            jq -r '.[] | "- platform `\(.platform)` · runtime `\(.runtimeVersion)` · update group `\(.group)`"' "$RUNNER_TEMP/update.json" || true
+          } >> "$GITHUB_STEP_SUMMARY"
