@@ -16,6 +16,8 @@
     "noEmit": true
   },
   "include": [
+    "App.tsx",
+    "index.ts",
     "src",
     "test"
   ],

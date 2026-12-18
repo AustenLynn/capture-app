@@ -8,9 +8,13 @@ import { buildPayload } from '../src/forms/buildPayload.ts';
 import { validateAnswer, campoVisible, seccionVisible } from '../src/forms/engine.ts';
 
 const __dir = dirname(fileURLToPath(import.meta.url));
-// Use the REAL seeded form-definition (placeholders left as {cat:..} strings — fine
-// for routing tests; we only care about bindings/structure, not resolved UUIDs).
-const formPath = join(__dir, '../../Planning/supabase/seed/boca_alamo_form.json');
+// Form-definition under test. Default: the committed fixture (same sections /
+// bindings / conditions as the seeded Boca del Álamo form, so the suite runs in CI
+// and on any checkout). To run against the REAL seed, which lives outside this repo:
+//   FORM_SEED_PATH=../Planning/supabase/seed/boca_alamo_form.json npm test
+// (placeholders left as {cat:..} strings — fine for routing tests; we only care
+// about bindings/structure, not resolved UUIDs).
+const formPath = process.env.FORM_SEED_PATH ?? join(__dir, 'fixtures/boca_alamo_form.json');
 const form = JSON.parse(readFileSync(formPath, 'utf8'));
 const definition = { secciones: form.secciones };
 const constantes = { 'faena.region_id': 'REG', 'faena.zona_pesca_id': 'ZON', 'faena.tipo_registro': 'BITACORA' };

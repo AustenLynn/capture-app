@@ -1,0 +1,78 @@
+{
+  "_nota": "FIXTURE SINTÉTICO para las pruebas unitarias (CI). Reproduce la ESTRUCTURA del formulario Boca del Álamo que ejercitan test/buildPayload.test.mjs (secciones, bindings, visible_si, factor kg→gr), no su contenido completo. El formulario real vive en Planning/supabase/seed/boca_alamo_form.json (fuera de este repo): para probar contra él, FORM_SEED_PATH=/ruta/al/seed.json npm test — o reemplaza este archivo por una copia del seed real.",
+  "secciones": [
+    {
+      "key": "generales",
+      "titulo": "Datos generales",
+      "entidad": "faena",
+      "campos": [
+        { "key": "fecha", "label": "Fecha", "tipo": "fecha", "requerido": true, "binding": { "tipo": "core", "columna": "faena.fecha" } },
+        { "key": "comunidad", "label": "Comunidad", "tipo": "catalogo", "binding": { "tipo": "core", "columna": "faena.comunidad_id", "catalogo": "cat_comunidad" } },
+        { "key": "tecnico", "label": "Técnico", "tipo": "catalogo", "binding": { "tipo": "core", "columna": "faena.tecnico_id", "catalogo": "cat_tecnico" } },
+        { "key": "capitan", "label": "Capitán", "tipo": "catalogo", "permite_proponer": true, "binding": { "tipo": "core", "columna": "faena.capitan_id", "catalogo": "cat_pescador" } },
+        { "key": "especie_objetivo", "label": "Especie objetivo", "tipo": "catalogo", "binding": { "tipo": "core", "columna": "faena_especie_objetivo.especie_id", "catalogo": "cat_especie" } },
+        { "key": "sitio", "label": "Sitio de pesca", "tipo": "catalogo", "binding": { "tipo": "core", "columna": "faena.sitio_pesca_id", "catalogo": "cat_sitio_pesca" } },
+        { "key": "tiempo", "label": "Tiempo efectivo de pesca (h)", "tipo": "decimal", "validacion": { "min": 0, "max": 72 }, "binding": { "tipo": "core", "columna": "faena.tiempo_efectivo_pesca_h" } },
+        { "key": "num_pescadores", "label": "Número de pescadores", "tipo": "entero", "validacion": { "min": 1, "max": 20 }, "binding": { "tipo": "core", "columna": "faena.num_pescadores" } },
+        { "key": "gasolina", "label": "Gasolina (L)", "tipo": "decimal", "binding": { "tipo": "core", "columna": "faena.gasolina_l" } }
+      ]
+    },
+    {
+      "key": "arte",
+      "titulo": "Arte de pesca",
+      "entidad": "faena_arte",
+      "repetible": true,
+      "min": 1,
+      "boton_agregar": "Agregar arte",
+      "campos": [
+        { "key": "tipo_arte", "label": "Tipo de arte", "tipo": "catalogo", "requerido": true, "binding": { "tipo": "core", "columna": "faena_arte.tipo_arte_id", "catalogo": "cat_tipo_arte" } },
+        { "key": "metodo", "label": "Método", "tipo": "seleccion_unica", "opciones": ["Fondo", "Deriva"], "visible_si": { "campo": "tipo_arte", "op": "==", "valor": "{cat_tipo_arte:Piola}" }, "binding": { "tipo": "core", "columna": "faena_arte.metodo" } },
+        { "key": "caida", "label": "Caída (m)", "tipo": "decimal", "visible_si": { "campo": "tipo_arte", "op": "==", "valor": "{cat_tipo_arte:Chinchorro}" }, "binding": { "tipo": "core", "columna": "faena_arte.caida_m" } }
+      ]
+    },
+    {
+      "key": "carnada",
+      "titulo": "Carnada",
+      "entidad": "carnada",
+      "repetible": true,
+      "boton_agregar": "Agregar carnada",
+      "campos": [
+        { "key": "origen", "label": "Origen", "tipo": "seleccion_unica", "opciones": [{ "label": "Comprada", "valor": "COMPRADA" }, { "label": "Pescada", "valor": "PESCADA" }], "binding": { "tipo": "core", "columna": "carnada.origen" } },
+        { "key": "arte_carnada", "label": "Arte con que se pescó", "tipo": "catalogo", "visible_si": { "campo": "origen", "op": "==", "valor": "PESCADA" }, "binding": { "tipo": "core", "columna": "carnada.tipo_arte_id", "catalogo": "cat_tipo_arte" } }
+      ]
+    },
+    {
+      "key": "tallas_gate",
+      "titulo": "Monitoreo de tallas",
+      "entidad": "faena",
+      "campos": [
+        { "key": "monitorear_tallas", "label": "¿Se midieron tallas?", "tipo": "seleccion_unica", "opciones": ["Sí", "No"], "binding": { "tipo": "ui" } }
+      ]
+    },
+    {
+      "key": "tallas",
+      "titulo": "Tallas",
+      "entidad": "medicion",
+      "repetible": true,
+      "boton_agregar": "Agregar talla",
+      "visible_si": { "campo": "monitorear_tallas", "op": "==", "valor": "Sí" },
+      "campos": [
+        { "key": "talla_especie", "label": "Especie", "tipo": "catalogo", "requerido": true, "binding": { "tipo": "core", "columna": "medicion.especie_id", "catalogo": "cat_especie" } },
+        { "key": "talla_long", "label": "Longitud total (cm)", "tipo": "decimal", "validacion": { "min": 1, "max": 300 }, "binding": { "tipo": "core", "columna": "medicion.longitud_total_cm" } },
+        { "key": "talla_peso", "label": "Peso (kg)", "tipo": "decimal", "unidad_captura": "kg", "almacena": "gr", "factor": 1000, "binding": { "tipo": "core", "columna": "medicion.peso_gr" } }
+      ]
+    },
+    {
+      "key": "pap",
+      "titulo": "Interacción con especies protegidas",
+      "entidad": "interaccion_etp",
+      "repetible": true,
+      "boton_agregar": "Agregar interacción",
+      "campos": [
+        { "key": "grupo_pap", "label": "Grupo", "tipo": "seleccion_unica", "opciones": ["Tortugas", "Aves", "Mamíferos"], "binding": { "tipo": "ui" } },
+        { "key": "especie_pap", "label": "Especie", "tipo": "catalogo", "binding": { "tipo": "core", "columna": "interaccion_etp.especie_id", "catalogo": "cat_especie" } },
+        { "key": "destino_pap", "label": "Destino", "tipo": "seleccion_unica", "opciones": ["Liberado vivo", "Muerto"], "binding": { "tipo": "core", "columna": "interaccion_etp.tipo_interaccion_id" } }
+      ]
+    }
+  ]
+}

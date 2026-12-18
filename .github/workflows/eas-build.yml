@@ -1,0 +1,261 @@
+# EAS Build — produce the Android APK on Expo's build servers.
+#
+#   · push of a tag v*            → "production" profile (the release APK)
+#   · Run workflow (manual)       → "preview" (QA, any branch) or "production"
+#                                   (only when run from a v* tag)
+#
+# A production build must be a tagged, verified commit of main: the tag has to match
+# app.json's version, the versionCode has to be higher than the previous tag's, and
+# typecheck + lint + tests run again right here before anything is sent to EAS.
+# One tag = one app version = one runtime version = one APK; the OTA guard in
+# eas-update.yml relies on that.
+#
+# Order matters for security (EXPO_TOKEN can publish to every tablet):
+#   1. the "tag is on main" check runs first, with plain git — no code of the tagged
+#      commit has run before it, so a tag pushed at an unreviewed commit stops there;
+#   2. EXPO_TOKEN is NOT in the job environment. Only the steps that call `eas` get
+#      it; `npm ci`, the tests and the repo's own scripts never see it.
+#
+# The workflow waits for the build and reports the EAS build page. The APK itself is
+# NOT attached to the (public) GitHub release or printed in the log: download it from
+# the build page, which requires access to the Expo account.
+name: EAS Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Build profile (production only works when run from a v* tag)
+        type: choice
+        options: [preview, production]
+        default: preview
+
+permissions: {}
+
+concurrency:
+  group: eas-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EAS_CLI_VERSION: 28.5.0
+  EXPO_NO_TELEMETRY: '1'
+  PROFILE: ${{ github.event_name == 'push' && 'production' || inputs.profile }}
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    environment: ${{ (github.event_name == 'push' || inputs.profile == 'production') && 'production' || 'preview' }}
+    permissions:
+      contents: read
+    outputs:
+      built: ${{ steps.wait.outputs.built }}
+      url: ${{ steps.start.outputs.url }}
+    env:
+      # No EXPO_TOKEN here — see the header. It is passed per step, to `eas` only.
+      REF_TYPE: ${{ github.ref_type }}
+      REF_NAME: ${{ github.ref_name }}
+    steps:
+      - name: Preconditions
+        id: pre
+        env:
+          # Only "is it configured?" — the token itself is not given to this step.
+          HAS_EXPO_TOKEN: ${{ secrets.EXPO_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in preview|production) ;; *) echo "::error::Unknown profile '$PROFILE'"; exit 1 ;; esac
+          if [ "$PROFILE" = "production" ] && [ "$REF_TYPE" != "tag" ]; then
+            echo "::error::Production builds are made from a version tag. Tag the commit (git tag v<version> && git push origin v<version>) or pick the tag under 'Use workflow from'."
+            exit 1
+          fi
+          if [ "$HAS_EXPO_TOKEN" != "true" ]; then
+            {
+              echo "### EAS Build: skipped — EXPO_TOKEN is not configured"
+              echo "Add an Expo access token as the secret \`EXPO_TOKEN\` of this job's environment (\`production\`; not a repository secret). See docs/PRODUCTION_CHECKLIST.md."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.pre.outputs.go == 'true'
+        with:
+          fetch-depth: 0          # tag history for the version checks
+          persist-credentials: false
+
+      # FIRST thing after the checkout, and git only: nothing from the checked-out commit
+      # (scripts, package.json, lifecycle hooks) has been executed yet. Whoever can push
+      # a v* tag must not be able to get unreviewed code into a job that will hold
+      # EXPO_TOKEN. Do not move repo code above this step.
+      - name: Release commit is on main (plain git, before any repo code runs)
+        if: steps.pre.outputs.go == 'true' && env.PROFILE == 'production'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Tag $REF_NAME is not on main. Release builds are made from commits that are merged to main."
+            exit 1
+          fi
+
+      - name: Release checks (tag ↔ app.json, versionCode bumped)
+        if: steps.pre.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          if [ "$PROFILE" = "production" ]; then
+            node scripts/check-release.mjs --tag "$REF_NAME"
+          else
+            node scripts/check-release.mjs
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.pre.outputs.go == 'true'
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # --ignore-scripts: no dependency lifecycle script runs in a job that will later
+      # hold EXPO_TOKEN (typecheck, lint, tests and the Expo bundler work without them).
+      - name: Install dependencies
+        if: steps.pre.outputs.go == 'true'
+        run: npm ci --ignore-scripts
+
+      # Self-contained: do not depend on a separate CI run having finished for the tag.
+      - name: Verify (secret guard, typecheck, lint, tests)
+        if: steps.pre.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          node scripts/check-secrets.mjs --git
+          npm run typecheck
+          npm run lint
+          npm test
+
+      - uses: expo/expo-github-action@5273c2136bd09c2a341fe3340d3e767ce5a13015 # v9.0.2
+        if: steps.pre.outputs.go == 'true'
+        with:
+          eas-version: ${{ env.EAS_CLI_VERSION }}
+          # Deliberately NO `token:` input — the action would export EXPO_TOKEN to every
+          # later step of the job. It only installs the CLI; the steps below log in.
+          packager: npm
+
+      # ---- From here on: the only steps that receive EXPO_TOKEN (each one calls eas) ----
+      - name: Expo login works
+        if: steps.pre.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: eas whoami > /dev/null
+
+      # The APK bakes in EXPO_PUBLIC_* from the EAS environment named in eas.json
+      # (profile "production" → environment "production", "preview" → "preview").
+      # `env -u EXPO_TOKEN`: the repo script that eas runs does not need the token.
+      - name: Validate the config of the EAS environment
+        if: steps.pre.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: eas env:exec "$PROFILE" "env -u EXPO_TOKEN node --experimental-strip-types scripts/check-env.mjs" --non-interactive
+
+      - name: Start the build
+        id: start
+        if: steps.pre.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          eas build --platform android --profile "$PROFILE" --non-interactive --no-wait --json > "$RUNNER_TEMP/build.json"
+          id=$(jq -r '.[0].id' "$RUNNER_TEMP/build.json")
+          if [ -z "$id" ] || [ "$id" = "null" ]; then
+            echo "::error::EAS did not return a build id."
+            exit 1
+          fi
+          account=$(node -p "require('./app.json').expo.owner")
+          slug=$(node -p "require('./app.json').expo.slug")
+          url="https://expo.dev/accounts/$account/projects/$slug/builds/$id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          {
+            echo "### EAS Build started — profile \`$PROFILE\`"
+            echo "Build page (Expo login required): $url"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for the build
+        id: wait
+        if: steps.pre.outputs.go == 'true'
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          BUILD_ID: ${{ steps.start.outputs.id }}
+          BUILD_URL: ${{ steps.start.outputs.url }}
+          # EAS free-tier queues can be long. The deadline is wall-clock time and sits
+          # well inside the job's timeout-minutes (150), so a slow queue ends with the
+          # clear message below and not with a raw "job timed out".
+          WAIT_MINUTES: '110'
+          MAX_CLI_FAILURES: '5'
+        run: |
+          set -uo pipefail
+          deadline=$((SECONDS + WAIT_MINUTES * 60))
+          failures=0
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            status=""
+            if timeout 120 eas build:view "$BUILD_ID" --json > "$RUNNER_TEMP/view.json" 2> "$RUNNER_TEMP/view.err"; then
+              status=$(jq -r '.status // empty' "$RUNNER_TEMP/view.json" 2>/dev/null || true)
+            fi
+            if [ -z "$status" ]; then
+              # The CLI failed or printed no status (expired token, network, EAS outage).
+              # A few in a row is a real problem: say so instead of polling for two hours.
+              failures=$((failures + 1))
+              echo "::warning::Could not read the build status ($failures/$MAX_CLI_FAILURES in a row)."
+              tail -n 5 "$RUNNER_TEMP/view.err" 2>/dev/null || true
+              if [ "$failures" -ge "$MAX_CLI_FAILURES" ]; then
+                echo "::error::'eas build:view' failed $failures times in a row (last output above). The build may still be running on EAS — check $BUILD_URL. No GitHub release was created."
+                exit 1
+              fi
+            else
+              failures=0
+            fi
+            case "$status" in
+              FINISHED)
+                {
+                  echo "### EAS Build: ✅ finished"
+                  echo "Download the APK from the build page and sideload it: $BUILD_URL"
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "built=true" >> "$GITHUB_OUTPUT"
+                exit 0 ;;
+              ERRORED|CANCELED)
+                echo "::error::EAS build $status — see $BUILD_URL"
+                exit 1 ;;
+            esac
+            sleep 60
+          done
+          echo "::error::Still not finished after $WAIT_MINUTES minutes. The build keeps running on EAS — check $BUILD_URL. No GitHub release was created."
+          exit 1
+
+  release:
+    name: GitHub release
+    needs: build
+    if: github.event_name == 'push' && needs.build.outputs.built == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write           # create the release — nothing else in this workflow can write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      BUILD_URL: ${{ needs.build.outputs.url }}
+    steps:
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "Release $TAG already exists — leaving it as it is."
+            exit 0
+          fi
+          printf '%s\n' \
+            "Android APK (sideload) built by EAS: $BUILD_URL" \
+            "" \
+            "The APK is downloaded from the EAS build page (Expo login required); it is intentionally not attached here." \
+            "After installing on a tablet, run the smoke test in DEVICE_TESTING.md." > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes

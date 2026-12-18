@@ -25,7 +25,11 @@ exists, so **no HMS work is needed for AppGallery** (no push notifications are u
 
 ## Findings in the code / config
 
-1. **🔴 Location permissions are declared but never used.** `app.json` requests
+1. **✅ RESOLVED (after this audit): the location permissions and `expo-location` were
+   removed** — verified unused by grep; `app.json` no longer declares any permission and the
+   merged manifest has no location permission. It is a native change, so it takes effect with
+   the next APK (not via OTA). The original finding, for the record:
+   **🔴 Location permissions are declared but never used.** `app.json` requests
    `ACCESS_FINE_LOCATION` + `ACCESS_COARSE_LOCATION` (each listed **twice** — a harmless but
    sloppy duplicate), and `expo-location` is a dependency — but **no code in `src/` or
    `App.tsx` ever calls it**. There is no GPS capture and no map in the current app (the

@@ -11,7 +11,7 @@
 //
 // Pure function: deterministic, no I/O. Unit-tested in test/buildPayload.test.mjs.
 
-import type { Answers, Campo, FormDefinition, Seccion } from './types';
+import type { Answers, Campo, FormDefinition } from './types';
 import type { Proposal } from './proposals';
 
 export interface BuildInput {
@@ -71,7 +71,7 @@ function applyFields(
   repeatEntity: string | null,
   repeatRow: Record<string, unknown> | null,
   singletons: Map<string, Record<string, unknown>>,
-  customs: Array<Record<string, unknown>>,
+  customs: Record<string, unknown>[],
   newId: () => string,
 ) {
   for (const campo of campos) {
@@ -115,7 +115,7 @@ export function buildPayload(input: BuildInput): Record<string, unknown> {
   }
 
   const payload: Record<string, unknown> = { faena };
-  const customs: Array<Record<string, unknown>> = [];
+  const customs: Record<string, unknown>[] = [];
   const singletons = new Map<string, Record<string, unknown>>();  // table → one row
 
   for (const sec of definition.secciones) {
@@ -132,7 +132,7 @@ export function buildPayload(input: BuildInput): Record<string, unknown> {
     // repeating child entity → array of rows (one per instance)
     const key = CHILD_KEY[entidad] ?? entidad;
     const list = Array.isArray(got) ? got : got ? [got] : [];
-    const rows = (payload[key] as Array<Record<string, unknown>>) ?? [];
+    const rows = (payload[key] as Record<string, unknown>[]) ?? [];
     for (const ans of list) {
       const row: Record<string, unknown> = { id: newId() };
       applyFields(sec.campos, ans as Record<string, unknown>, faena, entidad, row, singletons, customs, newId);
@@ -144,7 +144,7 @@ export function buildPayload(input: BuildInput): Record<string, unknown> {
   // singleton child rows (e.g. especie_objetivo bound inside the faena section)
   for (const [table, row] of singletons) {
     const key = CHILD_KEY[table] ?? table;
-    const existing = (payload[key] as Array<Record<string, unknown>>) ?? [];
+    const existing = (payload[key] as Record<string, unknown>[]) ?? [];
     existing.push(row);
     payload[key] = existing;
   }

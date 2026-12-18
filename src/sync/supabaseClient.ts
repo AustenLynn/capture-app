@@ -5,8 +5,9 @@
 // The session persists in the local SQLite kv store and works offline once cached.
 // The sync RPC stamps auth.uid() onto every faena (= the registrant = usuario.id).
 
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { SqliteAuthStorage } from '../db/kvStorage';
+import { createClient, isAuthRetryableFetchError, type SupabaseClient } from '@supabase/supabase-js';
+import { SqliteAuthStorage } from '../db/kvStorage.ts';
+import { fetchWithTimeout } from './fetchTimeout.ts';
 
 let _client: SupabaseClient | null = null;
 const USUARIO_KEY = 'usuario_perfil';
@@ -29,6 +30,8 @@ export function initSupabase(url: string, anonKey: string): SupabaseClient {
       autoRefreshToken: true,
       detectSessionInUrl: false,      // no deep-link OAuth in this app
     },
+    // Every request gets a deadline (RN's fetch has none) — see fetchTimeout.ts.
+    global: { fetch: fetchWithTimeout((input, init) => fetch(input, init)) },
   });
   return _client;
 }
@@ -82,9 +85,22 @@ export async function resetPasswordWithCode(email: string, token: string,
   if (e2) throw new Error(e2.message);
 }
 
+// Sign out of THIS device. Must work offline: supabase-js first tries to revoke the
+// session on the server and, when that request fails (no network), returns an error
+// WITHOUT clearing the stored session — the next app launch would silently log the
+// previous user back in. So on any failure we delete the stored session ourselves.
 export async function signOut(): Promise<void> {
   await SqliteAuthStorage.removeItem(USUARIO_KEY);
-  await supabase().auth.signOut();
+  const auth = supabase().auth;
+  let cleared = false;
+  try {
+    const { error } = await auth.signOut({ scope: 'local' });
+    cleared = !error;
+  } catch { /* fall through to the manual clear */ }
+  if (!cleared) {
+    const storageKey = (auth as unknown as { storageKey?: string }).storageKey;
+    if (storageKey) await SqliteAuthStorage.removeItem(storageKey);
+  }
 }
 
 // Load the signed-in user's profile (rol, tecnico_id, region…). Online: fetch +
@@ -106,11 +122,32 @@ export async function loadUsuario(): Promise<Usuario | null> {
   }
 }
 
+export const SIN_CONEXION =
+  'Sin conexión con el servidor. Tus faenas siguen guardadas en el dispositivo; sincroniza cuando tengas internet.';
+
+export const SESION_EXPIRADA =
+  'Tu sesión expiró. Toca "Salir", vuelve a iniciar sesión con internet y sincroniza de nuevo. Tus faenas pendientes se conservan en el dispositivo.';
+
 // The single sync call: hand the built payload to the atomic, idempotent RPC.
 // Conforms to SyncFn in outbox.ts. Throws on error so the outbox marks it retryable.
 export async function syncFaena(payload: Record<string, unknown>): Promise<void> {
+  // No usable session (refresh token revoked/expired, or the session was lost while
+  // the cached profile kept the app "logged in" offline): the RPC would run as anon
+  // and fail with an opaque permission error. Say what to do instead. The faena
+  // stays in the outbox and syncs after the next login.
+  //
+  // Careful: an EXPIRED ACCESS TOKEN WHILE OFFLINE is the normal state in the field
+  // (tokens last ~1 h). getSession() then fails to refresh with a *retryable* network
+  // error and keeps the stored session — that is "no connection", NOT "session
+  // expired". Telling the técnico to log out there would lock them out until they
+  // have internet again.
+  const { data, error: sessionError } = await supabase().auth.getSession();
+  if (sessionError && isAuthRetryableFetchError(sessionError)) throw new Error(SIN_CONEXION);
+  const user = data.session?.user;
+  if (!user || user.is_anonymous) throw new Error(SESION_EXPIRADA);
+
   // __answers is the raw form state stashed for offline re-editing — never upload it.
-  const { __answers, ...clean } = payload;
+  const { __answers: _answers, ...clean } = payload;
   const { error } = await supabase().rpc('crear_faena_completa', { payload: clean });
   if (error) throw new Error(error.message);
 }
